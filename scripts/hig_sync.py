@@ -154,7 +154,7 @@ def slugs(titles):
     """GitHub가 제목에 붙이는 앵커. 같은 제목은 -1, -2가 붙는다."""
     seen = collections.Counter()
     for title in titles:
-        slug = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+        slug = re.sub(r"[^\w\- ]", "", one_line(title).lower()).replace(" ", "-")
         yield f"{slug}-{seen[slug]}" if seen[slug] else slug
         seen[slug] += 1
 
@@ -406,11 +406,11 @@ def audit(sources, rendered, assets):
                 problems.append(f"{file}: {name}이 원본과 다름 {sorted(set(expected) ^ set(actual), key=str)[:4]}")
 
         expected = {(one_line(label), *source_target(url, file, files, sources)) for label, url in source_links(doc)}
-        actual = {(one_line(plain(label)), *markdown_target(link, file, anchors)) for label, link in re.findall(LINK, text)}
+        actual = {(one_line(plain(label)), *markdown_target(link, file, anchors)) for label, link in re.findall(LINK, without_code(text))}
         # 첫 페이지에는 원본에 없는 전체 목차가 붙는다.
         wrong = expected - actual if file == "index.md" else expected ^ actual
         problems += [f"{file}: 원본과 다른 링크 {link}" for link in sorted(wrong, key=str)]
-        for link in re.findall(r"\]\(([^)\s]+)\)", text):
+        for link in re.findall(r"\]\(([^)\s]+)\)", without_code(text)):
             target = local_target(link, file)
             if target and target not in assets and target not in rendered:
                 problems.append(f"{file}: 끊긴 링크 {link}")
@@ -426,7 +426,12 @@ def one_line(text):
 
 
 def plain(markdown):
-    return re.sub(r"\\([\\*`<\[\]|])", r"\1", markdown)
+    """이스케이프를 푼다. 코드 안의 역슬래시는 원문 그대로이고, 표를 위해 붙인 \\|만 예외다."""
+    return re.sub(r"\\([\\*`<\[\]|])|(`[^`]*`)", lambda m: m[1] or m[2].replace("\\|", "|"), markdown)
+
+
+def without_code(markdown):
+    return re.sub(r"(\\.)|`[^`]*`", lambda m: m[1] or "", markdown)
 
 
 def title_of(text):
@@ -459,7 +464,9 @@ def source_links(doc):
         if node.get("type") == "reference":
             yield node.get("overridingTitle") or references[node["identifier"]]["title"], references[node["identifier"]]["url"]
         elif node.get("type") == "links":
-            yield from ((references[i]["title"], references[i]["url"]) for i in node["items"])
+            for item in (references[i] for i in node["items"]):
+                yield item["title"], item["url"]
+                yield from ((n.get("overridingTitle") or references[n["identifier"]]["title"], references[n["identifier"]]["url"]) for n in walk(item.get("abstract", [])) if n.get("type") == "reference")
         elif node.get("type") == "video":
             reference = references[node["identifier"]]
             yield f"Video: {reference.get('alt') or ''}", f"/tutorials{variant_url(reference)}"
@@ -467,7 +474,8 @@ def source_links(doc):
 
 def source_target(url, file, files, sources):
     address, _, fragment = url.partition("#")
-    guide = re.fullmatch(rf"(?:https://developer\.apple\.com)?{ROOT}(?:/.*?)?([\w-]+)?/?", address, re.I)
+    address = address.partition("?")[0]
+    guide = re.fullmatch(rf"(?:https?://developer\.apple\.com)?{ROOT}(?:/.*?)?([\w-]+)?/?", address, re.I)
     target = file if not address else files.get(address.rstrip("/").rsplit("/", 1)[1].lower()) if guide else None
     if target is None:
         return url if re.match(r"[a-z]+:", url) else SITE + url, None

@@ -395,6 +395,28 @@ def test_damaged_manifest_stops_with_a_reason(site, out):
     assert snapshot(out) == before
 
 
+CODE = {"type": "codeVoice", "code": r"\\n [a](b)"}
+MOTION = "https://developer.apple.com/design/human-interface-guidelines/motion"
+
+
+@pytest.mark.parametrize(
+    "content, refs, line",
+    [
+        ([p(ref("x"))], {"x": topic(MOTION + "?language=objc", "Motion")}, "[Motion](motion.md)"),
+        ([p(ref("x"))], {"x": topic(MOTION.replace("https", "http") + "#Ease-in", "Motion")}, "[Motion](motion.md#ease-in)"),
+        ([{"type": "links", "items": ["x"]}], {"x": {**topic(ROOT + "/color", "Color"), "abstract": [t("See "), ref("y")]}, "y": topic(ROOT + "/motion", "Motion")}, "- [Color](color.md) — See [Motion](motion.md)"),
+        ([p("Type ", CODE, ".")], {}, r"Type `\\n [a](b)`."),
+        ([h(2, "Two  Spaces"), p(ref("x"))], {"x": topic("#Two--Spaces", "here")}, "[here](#two-spaces)"),
+    ],
+    ids=["query", "http", "link in summary", "code", "double space"],
+)
+def test_unusual_but_valid_source_does_not_block_the_refresh(site, out, content, refs, line):
+    site.add("odd", "Odd", content, refs)
+    r = sync(site, out)
+    assert r.returncode == 0, r.stderr
+    assert line in (out / "foundations/odd.md").read_text().split("\n")
+
+
 def lose_children(site):
     site.index({"title": "HIG", "path": ROOT})
 
