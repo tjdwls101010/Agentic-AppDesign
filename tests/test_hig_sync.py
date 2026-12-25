@@ -1,10 +1,14 @@
 """hig_sync.py를 file:// 원본으로 실제 실행해 확인한다. 원본 JSON은 Apple 형식을 본떠 직접 쓴 것이고, 기대값은 손으로 적었다."""
 
+import functools
+import hashlib
+import http.server
 import importlib.util
 import json
 import pathlib
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -53,8 +57,10 @@ COLOR = [
     row([p(img("bad.png", "Too faint")), p(img("crossout.png", "Don’t fade labels."))], [p(img("good.png")), p(img("checkmark.png"))]),
     {"type": "aside", "style": "note", "name": "Note", "content": [p("Test in sunlight.")]},
     {"type": "tabNavigator", "tabs": [{"title": "Light", "content": [p("Light text")]}, {"title": "Dark", "content": [h(4, "Dark"), p("Dark text")]}]},
-    p("Applies to every tab."),
+    p("Applies to every tab at 4.5:1."),
     h(2, "Specs"),
+    p("4.5:1"),
+    p("4.5:1"),
     {
         "type": "table",
         "header": "row",
@@ -66,8 +72,8 @@ COLOR = [
         "extendedData": {"1_1": {"colspan": 1, "rowspan": 2}, "2_1": {"colspan": 1, "rowspan": 0}},
     },
     row([row([p(img("one.png"))]), row([h(3, "One")])], [row([p(img("two.png"))]), row([h(3, "Two")])]),
-    p(ref("motion"), ", ", ref("motion-abs", "ease"), ", ", ref("motion-old"), ", ", ref("dead"), ", ", ref("api"), ", ", ref("self"), "."),
-    {"type": "unorderedList", "items": [{"content": [p("First")]}, {"content": [p("Second")]}]},
+    p("[Sort] by ", ref("motion"), ", ", ref("motion-abs", "ease"), ", ", ref("motion-old"), ", ", ref("dead"), ", ", ref("api"), ", ", ref("self"), ", ", ref("bare"), "."),
+    {"type": "unorderedList", "items": [{"content": [p("First")]}, {"content": [p("Second at 4.5:1.")]}]},
     {"type": "video", "identifier": "clip.mp4"},
 ]
 
@@ -78,6 +84,7 @@ COLOR_REFS = {
     "dead": topic(ROOT + "/motion#Gone", "Dead anchor"),
     "api": topic("/documentation/swiftui/color", "Color API"),
     "self": topic(ROOT + "/color#Specs", "Specs"),
+    "bare": {"type": "link", "title": "practices", "url": "#Best-practices"},
 }
 
 COLOR_MD = """\
@@ -121,9 +128,13 @@ Dark text
 
 **[End of tabs]**
 
-Applies to every tab.
+Applies to every tab at 4.5:1.
 
 ## Specs
+
+4.5:1
+
+4.5:1
 
 | Name | Use | Verdict |
 | --- | --- | --- |
@@ -138,10 +149,10 @@ Applies to every tab.
 
 ![Alt of two](../assets/two@2x.png)
 
-[Motion](motion.md), [ease](motion.md#ease-in), [Old path](motion.md), [Dead anchor](motion.md), [Color API](https://developer.apple.com/documentation/swiftui/color), [Specs](#specs).
+\\[Sort\\] by [Motion](motion.md), [ease](motion.md#ease-in), [Old path](motion.md), [Dead anchor](motion.md), [Color API](https://developer.apple.com/documentation/swiftui/color), [Specs](#specs), [practices](#best-practices).
 
 - First
-- Second
+- Second at 4.5:1.
 
 [Video: Alt of clip](https://developer.apple.com/tutorials/videos/com.apple.HIG/clip.mp4)
 """
@@ -208,8 +219,41 @@ def out(tmp_path):
     return tmp_path / "Apple Design Guide"
 
 
-def sync(site, out, *options):
-    return subprocess.run([sys.executable, str(SCRIPT), "--base", site.root.as_uri(), "--out", str(out), *options], capture_output=True, text=True)
+def sync(site, out, *options, base=None):
+    return subprocess.run([sys.executable, str(SCRIPT), "--base", base or site.root.as_uri(), "--out", str(out), *options], capture_output=True, text=True)
+
+
+@pytest.fixture
+def server(site):
+    """Apple처럼 ETag와 304로 답하고, 본문을 보낸 그림을 sent에 적는 서버."""
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            file = pathlib.Path(self.translate_path(self.path))
+            if not file.is_file():
+                return self.send_error(404)
+            body = file.read_bytes()
+            etag = f'"{hashlib.md5(body).hexdigest()}"'
+            fresh = self.headers["If-None-Match"] == etag
+            self.send_response(304 if fresh else 200)
+            self.send_header("ETag", etag)
+            if not fresh:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not fresh:
+                self.wfile.write(body)
+                if "/images/" in self.path:
+                    server.sent.append(file.name)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(site.root)))
+    server.sent = []
+    server.base = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
 
 
 def snapshot(out):
@@ -264,6 +308,91 @@ def test_refresh_reports_changes_and_keeps_the_users_file(site, out):
     assert not (out / "foundations/old.md").exists() and not (out / "assets/old@2x.png").exists()
     assert (out / "assets/bad@2x.png").read_bytes() == b"redrawn picture"
     assert (out / "foundations/memo.md").read_text() == "mine"
+
+
+def test_only_changed_or_damaged_images_are_downloaded_again(site, out, server):
+    assert sync(site, out, base=server.base).returncode == 0
+    assert sorted(server.sent) == ["bad@2x.png", "good@2x.png", "one@2x.png", "two@2x.png"]
+    server.sent.clear()
+    assert sync(site, out, base=server.base).returncode == 0
+    assert server.sent == []
+    site.file("images/com.apple.HIG/good@2x.png").write_bytes(b"PIXELS of good")
+    (out / "assets/one@2x.png").write_bytes(b"pixels of 0ne")
+    r = sync(site, out, base=server.base)
+    assert r.returncode == 0
+    assert sorted(server.sent) == ["good@2x.png", "one@2x.png"]
+    assert (out / "assets/good@2x.png").read_bytes() == b"PIXELS of good"
+    assert (out / "assets/one@2x.png").read_bytes() == b"pixels of one"
+
+
+def test_users_files_next_to_the_copy_survive(site, out):
+    names = ["index.md.part", "assets/bad@2x.png.part"]
+    for name in names:
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).write_text("mine")
+    assert sync(site, out).returncode == 0
+    assert [(out / name).read_text() for name in names] == ["mine", "mine"]
+
+
+def test_leftovers_of_a_killed_run_are_cleaned_up(site, out):
+    (out / ".hig_sync-killed").mkdir(parents=True)
+    (out / ".hig_sync-killed/half.png").write_text("half")
+    assert sync(site, out).returncode == 0
+    assert not list(out.glob(".hig_sync-*"))
+
+
+def test_never_writes_or_deletes_through_a_symlink(site, out, tmp_path):
+    assert sync(site, out).returncode == 0
+    outside = tmp_path / "outside"
+    (out / "foundations").rename(outside)
+    (out / "foundations").symlink_to(outside)
+    lose_most_pages(site)
+    before = snapshot(outside)
+    r = sync(site, out, "--accept-removals")
+    assert r.returncode == 2
+    assert "foundations" in r.stderr
+    assert snapshot(outside) == before
+
+
+def test_a_file_where_a_folder_is_needed_stops_before_writing(site, out):
+    assert sync(site, out).returncode == 0
+    (out / "foundations/motion").write_text("mine")
+    site.children[0]["children"][1]["children"] = [{"title": "Ease", "path": ROOT + "/ease"}]
+    site.page("ease", "Ease", [p("Ease.")])
+    before = snapshot(out)
+    r = sync(site, out, "--accept-removals")
+    assert r.returncode == 2
+    assert "foundations/motion:" in r.stderr
+    assert snapshot(out) == before
+
+
+def test_page_that_gains_children_moves_into_its_folder(site, out):
+    assert sync(site, out).returncode == 0
+    site.children[0]["children"][1]["children"] = [{"title": "Ease", "path": ROOT + "/ease"}]
+    site.page("ease", "Ease", [p("Ease.")])
+    assert sync(site, out, "--accept-removals").returncode == 0
+    assert (out / "foundations/motion/index.md").exists() and (out / "foundations/motion/ease.md").exists()
+    assert not (out / "foundations/motion.md").exists()
+
+
+def test_users_file_in_the_place_of_a_failed_image_is_kept(site, out):
+    source = site.file("images/com.apple.HIG/bad@2x.png")
+    source.unlink()
+    assert sync(site, out).returncode == 1
+    (out / "assets/bad@2x.png").write_text("mine")
+    source.write_bytes(b"pixels of bad")
+    assert sync(site, out).returncode == 2
+    assert (out / "assets/bad@2x.png").read_text() == "mine"
+
+
+def test_damaged_manifest_stops_with_a_reason(site, out):
+    assert sync(site, out).returncode == 0
+    (out / "_manifest.json").write_text("{")
+    before = snapshot(out)
+    r = sync(site, out)
+    assert r.returncode == 2
+    assert "_manifest.json" in r.stderr
+    assert snapshot(out) == before
 
 
 def lose_children(site):
@@ -347,6 +476,10 @@ def test_failed_image_refresh_keeps_the_old_file_and_retries(site, out):
         ("second | **❌ Incorrect** |", "second | **✅ Correct** |"),
         ("(motion.md#ease-in)", "(motion.md#nowhere)"),
         ("(motion.md)", "(missing.md)"),
+        ("\n\n4.5:1\n\n4.5:1\n", "\n\n4.5:1\n\n45:1\n"),
+        ("[Specs](#specs)", "[Specs](#best-practices)"),
+        ("[Old path](motion.md)", "[Old path](color.md)"),
+        ("documentation/swiftui/color)", "documentation/swiftui/image)"),
     ],
 )
 def test_audit_catches_damaged_markdown(site, old, new):

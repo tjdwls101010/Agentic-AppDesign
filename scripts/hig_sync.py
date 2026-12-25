@@ -15,7 +15,9 @@ import os
 import pathlib
 import posixpath
 import re
+import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +27,7 @@ SITE = "https://developer.apple.com"
 ROOT = "/design/human-interface-guidelines"
 INDEX = "/tutorials/data/index/design--human-interface-guidelines"
 MANIFEST = "_manifest.json"
+STAGING = ".hig_sync-"
 WORKERS = 8
 ATTEMPTS = 3
 MAX_REMOVED = 0.2
@@ -39,10 +42,10 @@ class Refused(Exception):
 # ---- 원본 받기
 
 
-def open_url(url, version=None):
+def open_url(url, etag=None):
     headers = {"User-Agent": "Mozilla/5.0"}
-    if version:
-        headers["If-None-Match"] = version
+    if etag:
+        headers["If-None-Match"] = etag
     return urllib.request.urlopen(urllib.request.Request(urllib.parse.quote(url, safe=":/@~%?&=+,()"), headers=headers), timeout=60)
 
 
@@ -50,7 +53,7 @@ def with_retries(action):
     for attempt in range(ATTEMPTS):
         try:
             return action()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             if attempt == ATTEMPTS - 1:
                 raise
             time.sleep(0.3 * (attempt + 1))
@@ -67,28 +70,28 @@ def fetch_json(url):
         raise Refused(f"{url}을 읽지 못했습니다: {error}") from error
 
 
-def fetch_image(url, target, known):
-    """원격이 known과 다를 때만 target을 바꾼다. 돌려주는 기록은 교체가 끝난 파일의 것이라, 실패한 갱신은 다음 실행에서 다시 시도된다."""
-    current = known if known and target.is_file() and target.stat().st_size == known["size"] else None
+def fetch_image(url, staged, current):
+    """원격이 current(지금 파일의 기록)와 다를 때만 staged에 받는다. (기록, 새로 받았는지)를 준다."""
 
     def action():
         try:
-            response = open_url(url, current and current["version"])
+            with open_url(url, current and current["etag"]) as response:
+                data, etag = response.read(), response.headers["ETag"]
         except urllib.error.HTTPError as error:
             if error.code == 304 and current:
                 return current, False
             raise
-        with response:
-            version = response.headers["ETag"] or f"{response.headers['Last-Modified']} {response.headers['Content-Length']}"
-            if current and version == current["version"]:
-                return current, False
-            data = response.read()
-        partial = target.with_name(target.name + ".part")
-        partial.write_bytes(data)
-        os.replace(partial, target)
-        return {"url": url, "version": version, "size": len(data)}, True
+        record = {"url": url, "etag": etag, "sha256": digest(data)}
+        if current and record["sha256"] == current["sha256"]:
+            return record, False
+        staged.write_bytes(data)
+        return record, True
 
     return with_retries(action)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 # ---- 목차
@@ -138,8 +141,10 @@ class Layout:
 def walk(node):
     if isinstance(node, dict):
         yield node
-        for value in node.values():
-            yield from walk(value)
+        for key, value in node.items():
+            # overridingTitle과 같은 글이 한 번 더 들어 있는 칸이다.
+            if key != "overridingTitleInlineContent":
+                yield from walk(value)
     elif isinstance(node, list):
         for value in node:
             yield from walk(value)
@@ -363,6 +368,8 @@ class Page:
         return posixpath.relpath(file, self.folder or ".")
 
     def url(self, url):
+        if url.startswith("#"):
+            url = self.path + url
         target = self.site.layout.resolve(url)
         if target is None:
             return url if re.match(r"[a-z]+:", url) else SITE + url
@@ -383,35 +390,98 @@ class Page:
 
 def audit(sources, rendered, assets):
     """sources와 rendered는 둘 다 파일 위치가 키다. 찾은 문제를 문장으로 돌려준다."""
-    anchors = {file: set(slugs(re.sub(r"\\(.)", r"\1", h) for h in re.findall(r"^#{1,6} (.+)$", text, re.M))) for file, text in rendered.items()}
+    headings = {file: re.findall(r"^#{1,6} (.+)$", text, re.M)[1:] for file, text in rendered.items()}
+    anchors = {file: list(slugs(plain(h) for h in [title_of(text), *headings[file]]))[1:] for file, text in rendered.items()}
+    files = {slug_of(file): file for file in rendered}
     problems = []
     for file, doc in sources.items():
         text = rendered[file]
-        found = squash(text)
-        problems += [f"{file}: 빠진 글 {s[:80]!r}" for s in source_strings(doc) if squash(s) not in found]
+        body = plain(re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S))
+        strings = [one_line(s) for s in source_strings(doc)]
+        # 있는지만 보면, 같은 숫자가 표의 다른 칸에도 있을 때 하나가 망가져도 지나친다. 병합 칸은 값을 반복하므로 더 많은 것은 괜찮다.
+        whole = "\0".join(strings)
+        problems += [f"{file}: 빠진 글 {s[:80]!r}" for s in dict.fromkeys(strings) if s and body.count(s) < whole.count(s)]
         for name, expected, actual in (("그림 판정", source_verdicts(doc), markdown_verdicts(text)), ("표 판정", source_table_verdicts(doc), markdown_table_verdicts(text, doc))):
             if expected != actual:
                 problems.append(f"{file}: {name}이 원본과 다름 {sorted(set(expected) ^ set(actual), key=str)[:4]}")
+
+        expected = {(one_line(label), *source_target(url, file, files, sources)) for label, url in source_links(doc)}
+        actual = {(one_line(plain(label)), *markdown_target(link, file, anchors)) for label, link in re.findall(LINK, text)}
+        # 첫 페이지에는 원본에 없는 전체 목차가 붙는다.
+        wrong = expected - actual if file == "index.md" else expected ^ actual
+        problems += [f"{file}: 원본과 다른 링크 {link}" for link in sorted(wrong, key=str)]
         for link in re.findall(r"\]\(([^)\s]+)\)", text):
-            if re.match(r"[a-z]+:", link):
-                continue
-            path, _, anchor = link.partition("#")
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(file), path)) if path else file
-            if target not in assets and target not in rendered or anchor and anchor not in anchors.get(target, ()):
+            target = local_target(link, file)
+            if target and target not in assets and target not in rendered:
                 problems.append(f"{file}: 끊긴 링크 {link}")
     return problems
 
 
-def squash(text):
-    return re.sub(r"[\W_]+", "", text).lower()
+# 그림이 아닌 링크. Apple 문서 URL에는 view/glasseffect(_:in:)처럼 괄호가 한 겹 들어간다.
+LINK = r"(?<![!\\])\[((?:\\.|[^\[\]\\])*)\]\(((?:[^()\s]|\([^()\s]*\))*)\)"
+
+
+def one_line(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def plain(markdown):
+    return re.sub(r"\\([\\*`<\[\]|])", r"\1", markdown)
+
+
+def title_of(text):
+    return re.search(r"^# (.+)$", text, re.M)[1]
+
+
+def slug_of(file):
+    return ROOT[8:] if file == "index.md" else posixpath.basename(file.removesuffix("/index.md").removesuffix(".md"))
+
+
+def local_target(link, file):
+    path = link.partition("#")[0]
+    if re.match(r"[a-z]+:", link):
+        return None
+    return posixpath.normpath(posixpath.join(posixpath.dirname(file), path)) if path else file
+
+
+def markdown_target(link, file, anchors):
+    """(가리키는 곳, 그 페이지의 몇 번째 제목인지)."""
+    target, anchor = local_target(link, file), link.partition("#")[2]
+    if target is None:
+        return link, None
+    known = anchors.get(target, [])
+    return target, (known.index(anchor) if anchor in known else f"없는 앵커 {anchor}") if anchor else None
+
+
+def source_links(doc):
+    references = doc["references"]
+    for node in walk([doc.get("abstract", []), doc["primaryContentSections"]]):
+        if node.get("type") == "reference":
+            yield node.get("overridingTitle") or references[node["identifier"]]["title"], references[node["identifier"]]["url"]
+        elif node.get("type") == "links":
+            yield from ((references[i]["title"], references[i]["url"]) for i in node["items"])
+        elif node.get("type") == "video":
+            reference = references[node["identifier"]]
+            yield f"Video: {reference.get('alt') or ''}", f"/tutorials{variant_url(reference)}"
+
+
+def source_target(url, file, files, sources):
+    address, _, fragment = url.partition("#")
+    guide = re.fullmatch(rf"(?:https://developer\.apple\.com)?{ROOT}(?:/.*?)?([\w-]+)?/?", address, re.I)
+    target = file if not address else files.get(address.rstrip("/").rsplit("/", 1)[1].lower()) if guide else None
+    if target is None:
+        return url if re.match(r"[a-z]+:", url) else SITE + url, None
+    names = [n["anchor"].lower() for n in walk(sources[target]["primaryContentSections"]) if n.get("type") == "heading"] if target in sources else []
+    return target, names.index(fragment.lower()) if fragment.lower() in names else None
 
 
 def source_strings(doc):
     yield doc["metadata"]["title"]
     for node in walk([doc.get("abstract", []), doc["primaryContentSections"]]):
-        for key in ("text", "code", "title", "name", "overridingTitle"):
-            if isinstance(node.get(key), str):
-                yield node[key]
+        if node.get("type") == "tabNavigator":
+            # 탭 이름과 같은 제목으로 시작하는 탭은 제목만 남긴다.
+            yield from (tab["title"] for tab in node["tabs"] if not (tab["content"] and tab["content"][0].get("text", "").strip() == tab["title"].strip()))
+        yield from (node[key] for key in ("text", "code", "name") if isinstance(node.get(key), str))
         if node.get("type") in ("image", "video") and not verdict_name(node):
             yield doc["references"][node["identifier"]].get("alt") or ""
 
@@ -493,73 +563,111 @@ def sync(base, out, accept_removals=False):
     problems = audit({layout.files[path]: doc for path, doc in docs.items()}, pages, set(site.images))
     if problems:
         raise Refused("변환 결과가 원본과 다릅니다.\n" + "\n".join(problems[:20]))
-
-    manifest = out / MANIFEST
-    old = json.loads(manifest.read_text()) if manifest.exists() else {"pages": {}, "images": {}}
-    before = {file: digest for file, digest in old["pages"].items() if digest}
-    gone = sorted(set(before) - set(pages))
-    if len(gone) > MAX_REMOVED * len(before) and not accept_removals:
-        raise Refused(f"페이지 {len(before)}개 중 {len(gone)}개가 사라집니다. Apple이 정말 지운 것이면 --accept-removals를 붙여 다시 실행하세요.\n" + "\n".join(gone[:20]))
-    planned = [*pages, *site.images]
-    strangers = [f for f in planned if f not in old["pages"] and f not in old["images"] and os.path.lexists(out / f)]
-    if strangers:
-        raise Refused("이 스크립트가 만들지 않은 파일이 쓸 자리에 있습니다. 옮긴 뒤 다시 실행하세요.\n" + "\n".join(strangers[:20]))
-
-    # 쓰기 전에 소유할 파일을 먼저 적어 둔다. 도중에 끊겨도 다음 실행이 그 파일들을 남의 것으로 오인하지 않는다.
-    state = {"synced_at": old.get("synced_at"), "pages": {**dict.fromkeys(pages), **old["pages"]}, "images": {**dict.fromkeys(site.images), **old["images"]}}
-    write(manifest, dump(state))
-    (out / "assets").mkdir(exist_ok=True)
-    failed, fetched = {}, 0
-
-    def update(file):
-        try:
-            return file, *fetch_image(base + site.images[file], out / file, old["images"].get(file)), None
-        except (OSError, ValueError) as error:
-            return file, None, False, error
-
-    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        for file, record, is_new, error in pool.map(update, list(site.images)):
-            if error:
-                failed[file] = str(error)
-            else:
-                state["images"][file] = record
-                fetched += is_new
     warnings = list(dict.fromkeys(site.warnings))
-    pages = site.render(remote={file for file in failed if not (out / file).is_file()})
 
-    digests = {file: hashlib.sha256(text.encode()).hexdigest() for file, text in pages.items()}
-    for file, text in pages.items():
-        if not (out / file).is_file() or (out / file).read_bytes() != text.encode():
-            write(out / file, text)
-    for file in {*old["pages"], *old["images"]} - set(planned):
-        (out / file).unlink(missing_ok=True)
-        folder = (out / file).parent
-        while folder != out and folder.is_dir() and not any(folder.iterdir()):
-            folder.rmdir()
-            folder = folder.parent
-    write(manifest, dump({"synced_at": datetime.date.today().isoformat(), "pages": digests, "images": {f: state["images"][f] for f in site.images}}))
+    old = read_manifest(out)
+    gone = sorted(set(old["pages"]) - set(pages))
+    if len(gone) > MAX_REMOVED * len(old["pages"]) and not accept_removals:
+        raise Refused(f"페이지 {len(old['pages'])}개 중 {len(gone)}개가 사라집니다. Apple이 정말 지운 것이면 --accept-removals를 붙여 다시 실행하세요.\n" + "\n".join(gone[:20]))
+    owned = {*old["pages"], *old["images"]}
+    blocked = obstacles(out, {*pages, *site.images}, owned)
+    if blocked:
+        raise Refused("쓸 자리에 이 스크립트가 만들지 않은 것이 있습니다. 옮긴 뒤 다시 실행하세요.\n" + "\n".join(blocked[:20]))
 
-    added = sorted(set(pages) - set(before))
-    changed = sorted(f for f in before if f in pages and before[f] != digests[f])
-    report = [f"페이지 {len(pages)}개: 새로 생김 {len(added)} · 바뀜 {len(changed)} · 사라짐 {len(gone)}", f"그림 {len(site.images)}개: 새로 받음 {fetched} · 실패 {len(failed)}"]
-    if before:
+    # 받는 동안에는 기존 사본을 건드리지 않고, 다 받은 뒤 이름만 바꿔 한 번에 설치한다. 오래 걸리는 내려받기가 끊겨도 사본은 이전 상태로 온전하다.
+    out.mkdir(parents=True, exist_ok=True)
+    for leftover in out.glob(f"{STAGING}*"):  # 강제로 종료된 실행이 남긴 것
+        shutil.rmtree(leftover, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix=STAGING, dir=out) as temporary:
+        staging = pathlib.Path(temporary)
+        images, fetched, failed = fetch_images(base, site.images, out, staging, old["images"])
+        pages = site.render(remote=set(site.images) - set(images))
+        digests = {file: digest(text.encode()) for file, text in pages.items()}
+        new = {"synced_at": datetime.date.today().isoformat(), "pages": digests, "images": images}
+
+        # 설치 도중 끊겨도 다음 실행이 새 파일과 지울 파일을 모두 자기 것으로 알아보도록, 합친 기록을 먼저 쓴다.
+        install(manifest_text({**new, "pages": {**old["pages"], **digests}, "images": {**old["images"], **images}}), out / MANIFEST, staging)
+        for file in fetched:
+            (out / file).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging / posixpath.basename(file), out / file)
+        for file in sorted(pages, key=lambda f: f == "index.md"):
+            install(pages[file], out / file, staging)
+        for file in owned - set(pages) - set(images):
+            remove(out, file)
+        install(manifest_text(new), out / MANIFEST, staging)
+
+    added = sorted(set(pages) - set(old["pages"]))
+    changed = sorted(f for f in pages if f in old["pages"] and old["pages"][f] != digests[f])
+    report = [f"페이지 {len(pages)}개: 새로 생김 {len(added)} · 바뀜 {len(changed)} · 사라짐 {len(gone)}", f"그림 {len(site.images)}개: 새로 받음 {len(fetched)} · 실패 {len(failed)}"]
+    if old["pages"]:
         report += [f"  {label} {file}" for label, files in (("새로 생김", added), ("바뀜", changed), ("사라짐", gone)) for file in files]
     return report + [f"경고 {w}" for w in warnings], failed
 
 
-def write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".part")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+def fetch_images(base, urls, out, staging, known):
+    """(쓸 수 있는 그림의 기록, staging에 새로 받은 파일들, 실패한 파일과 이유). 실패해도 지금 파일이 온전하면 옛 기록을 남겨 다음 실행이 다시 확인한다."""
+
+    def update(file):
+        path, record = out / file, known.get(file)
+        current = record if record and path.is_file() and digest(path.read_bytes()) == record["sha256"] else None
+        try:
+            return file, *fetch_image(base + urls[file], staging / posixpath.basename(file), current), None
+        except (OSError, ValueError) as error:
+            return file, current, False, str(error)
+
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        results = list(pool.map(update, urls))
+    return {f: record for f, record, _, _ in results if record}, [f for f, _, new, _ in results if new], {f: error for f, _, _, error in results if error}
 
 
-def dump(value):
+def read_manifest(out):
+    path = out / MANIFEST
+    if not path.exists():
+        return {"pages": {}, "images": {}}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        return {"pages": dict(manifest["pages"]), "images": dict(manifest["images"])}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"{path}를 읽을 수 없어 어느 파일이 이 스크립트의 것인지 알 수 없습니다. 사본 폴더를 다른 곳으로 옮기고 다시 실행하세요. ({error})") from error
+
+
+def obstacles(out, targets, owned):
+    """쓰거나 지울 자리에 있는 남의 파일과, 폴더 밖으로 새는 심볼릭 링크."""
+    found = {}
+    for file in sorted(targets | owned):
+        path = out / file
+        for folder in [out.joinpath(*path.relative_to(out).parts[:n]) for n in range(1, len(pathlib.PurePath(file).parts))]:
+            if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                found[folder.relative_to(out).as_posix()] = "폴더여야 하는 자리"
+        if path.is_symlink() or path.is_dir() or (path.exists() and file not in owned):
+            found[file] = "파일을 쓸 자리"
+    return [f"{file}: {why}" for file, why in found.items()]
+
+
+def install(text, target, staging):
+    data = text.encode()
+    if target.is_file() and target.read_bytes() == data:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = staging / "page"
+    staged.write_bytes(data)
+    os.replace(staged, target)
+
+
+def remove(out, file):
+    (out / file).unlink(missing_ok=True)
+    folder = (out / file).parent
+    while folder != out and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
+def manifest_text(value):
     return json.dumps(value, ensure_ascii=False, indent=1) + "\n"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Apple Human Interface Guidelines 영어판을 로컬 markdown으로 받고 갱신한다.", epilog="종료 코드: 0 모두 받음 | 1 글은 저장했으나 일부 그림을 받지 못함(다시 실행하면 재시도) | 2 아무것도 바꾸지 않고 멈춤")
+    parser = argparse.ArgumentParser(description="Apple Human Interface Guidelines 영어판을 로컬 markdown으로 받고 갱신한다.", epilog="종료 코드: 0 모두 받음 | 1 글은 저장했으나 일부 그림을 받지 못함(다시 실행하면 재시도) | 2 아무것도 바꾸지 않고 멈춤 | 3 저장하다가 멈춤(다시 실행하면 이어서 맞춤)")
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / ".tmp" / "Apple Design Guide", help="저장할 폴더 (기본: 레포의 .tmp/Apple Design Guide)")
     parser.add_argument("--base", default=SITE, help="원본 주소. 같은 경로로 놓은 file:// 폴더도 된다 (기본: %(default)s)")
     parser.add_argument("--accept-removals", action="store_true", help="페이지가 한꺼번에 20%% 넘게 사라져도 진행한다")
@@ -569,6 +677,9 @@ def main():
     except Refused as error:
         print(f"멈춤: {error}\n기존 파일은 바꾸지 않았습니다.", file=sys.stderr)
         return 2
+    except OSError as error:
+        print(f"저장하다가 멈췄습니다: {error}\n원인을 없앤 뒤 다시 실행하면 이어서 맞춥니다.", file=sys.stderr)
+        return 3
     print("\n".join(report))
     for file, reason in failed.items():
         print(f"받지 못한 그림 {file}: {reason}", file=sys.stderr)
