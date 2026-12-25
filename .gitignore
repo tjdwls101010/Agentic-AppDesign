@@ -1,0 +1,15 @@
+# 로컬 참고 자료: Apple 디자인 가이드 사본 등 남의 저작물이 있어 올리지 않는다
+.tmp/
+
+# macOS
+.DS_Store
+
+# 로컬 세션 기록으로 향하는 심볼릭 링크 (기기 고유 절대경로)
+.claude/histories
+
+# 작업자 실행 기록
+.delegate-runs/
+
+# Python
+__pycache__/
+.pytest_cache/
